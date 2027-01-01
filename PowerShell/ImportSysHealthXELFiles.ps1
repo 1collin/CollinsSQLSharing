@@ -1,17 +1,31 @@
-$SourceDir = "C:\Temp\MyData\system_health_XeLogs";
-# $WindowStartUTC = [datetime]::ParseExact('2024-05-06 16:30:00', 'yyyy-MM-dd HH:mm:ss', $null);
-# $WindowEndUTC = [datetime]::ParseExact('2024-05-06 19:30:00', 'yyyy-MM-dd HH:mm:ss', $null);
+$SourceDirs = @(
+    "C:\Temp\MyData\2026-12-08\Log\syshealth",
+    "C:\Temp\MyData\2026-12-08\Log\sqldiag"
+);
+$SqlSrv = "192.168.0.101\SQL2022";
+$Db = "DB_Name_Here";
+$Schema = "syshealth";
+ 
+[bool]$sqlAuth = $true;
+[PSCredential]$credential = $null;
+
+
+# $WindowStartUTC = [datetime]::ParseExact('2025-05-06 16:30:00', 'yyyy-MM-dd HH:mm:ss', $null);
+# $WindowEndUTC = [datetime]::ParseExact('2025-05-06 19:30:00', 'yyyy-MM-dd HH:mm:ss', $null);
 
 # $wt = (Get-ChildItem $SourceDir).LastWriteTimeUtc | Where-Object {$_ -gt $WindowEndUTC} | Measure-Object -Minimum | Select-Object
 # $FileNames = ((Get-ChildItem $SourceDir) | Where-Object {$_.LastWriteTimeUtc -ge $WindowStartUTC -and $_.LastWriteTimeUtc -le $wt.Minimum}).FullName
 
-$FileNames = (Get-ChildItem -LiteralPath $SourceDir).FullName
-   # @("C:\Temp\CXData\DataFiles\system_health_0_133821415102520000.xel");
-$SqlSrv = "192.168.0.101\SQL2022";
-$Db = "DB_Name_Here";
-$Schema = "syshealth"; 
+$FileNames = foreach($SourceDir in $SourceDirs)
+{
+    Get-ChildItem -LiteralPath $SourceDir -File -Filter '*.xel' | Select-Object -ExpandProperty FullName
+}
 
-
+if($sqlAuth)
+{
+    $credential = Get-Credential -Message "Enter SQL Auth Credentials"
+    #$credential = New-Object System.Management.Automation.PSCredential ($username, $securePassword)
+}
 
 # ConvertTo-Bool was taken from https://powershellfaqs.com/convert-string-to-boolean-in-powershell/
 Function ConvertTo-Bool {
@@ -26,6 +40,48 @@ Function ConvertTo-Bool {
         '^(0|false|no|off)$' { return $false }
         default { throw "Invalid input: '$Value'. Please use 1/0, true/false, yes/no, or on/off." }
     }
+}
+
+Function Get-NestedXeFieldValue {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory=$true)]
+        [System.Xml.XmlElement]$EventElement,
+        [Parameter(Mandatory=$true)]
+        [string]$Name
+    )
+
+    foreach($dataElement in $EventElement.SelectNodes('./data'))
+    {
+        if([string]$dataElement.name -eq $Name)
+        {
+            $valueElement = $dataElement.SelectSingleNode('./value')
+            if($null -ne $valueElement)
+            {
+                return [string]$valueElement.InnerText
+            }
+            return $null
+        }
+    }
+
+    return $null
+}
+
+Function Get-XmlAttributeValue {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory=$true)]
+        [System.Xml.XmlElement]$Element,
+        [Parameter(Mandatory=$true)]
+        [string]$Name
+    )
+
+    if($Element.HasAttribute($Name))
+    {
+        return $Element.GetAttribute($Name)
+    }
+
+    return $null
 }
 
 #Let's create datatables to hold data until populating into SQL Server
@@ -53,6 +109,7 @@ $Tables.Add($IOPendingReqsTable);
 $QPStatsTable = New-Object system.Data.DataTable 'QueryProcessingStats';
 $QPCol = New-Object system.Data.DataColumn timestamp,([datetime]); $QPStatsTable.columns.add($QPCol);
 $QPCol = New-Object system.Data.DataColumn maxWorkers,([int]); $QPStatsTable.columns.add($QPCol);
+$QPCol = New-Object system.Data.DataColumn workersIdle,([int]); $QPStatsTable.columns.add($QPCol);
 $QPCol = New-Object system.Data.DataColumn workersCreated,([int]); $QPStatsTable.columns.add($QPCol);
 $QPCol = New-Object system.Data.DataColumn tasksCompletedWithinInterval,([int]); $QPStatsTable.columns.add($QPCol);
 $QPCol = New-Object system.Data.DataColumn pendingTasks,([int]); $QPStatsTable.columns.add($QPCol);
@@ -270,15 +327,230 @@ $WaitCol = New-Object system.Data.DataColumn callstack_rva,([string]); $WaitTabl
 
 $Tables.Add($WaitTable);
 
+$SchedulerMonitorTable = New-Object system.Data.DataTable 'SchedulerMonitorSystemHealthRingBuffer';
+$SchedulerMonitorCol = New-Object system.Data.DataColumn call_stack,([string]); $SchedulerMonitorCol.MaxLength = 8000; $SchedulerMonitorTable.columns.add($SchedulerMonitorCol);
+$SchedulerMonitorCol = New-Object system.Data.DataColumn id,([int]); $SchedulerMonitorTable.columns.add($SchedulerMonitorCol);
+$SchedulerMonitorCol = New-Object system.Data.DataColumn kernel_mode_time,([long]); $SchedulerMonitorTable.columns.add($SchedulerMonitorCol);
+$SchedulerMonitorCol = New-Object system.Data.DataColumn memory_utilization,([int16]); $SchedulerMonitorTable.columns.add($SchedulerMonitorCol);
+$SchedulerMonitorCol = New-Object system.Data.DataColumn page_faults,([int]); $SchedulerMonitorTable.columns.add($SchedulerMonitorCol);
+$SchedulerMonitorCol = New-Object system.Data.DataColumn process_utilization,([int16]); $SchedulerMonitorTable.columns.add($SchedulerMonitorCol);
+$SchedulerMonitorCol = New-Object system.Data.DataColumn system_idle,([int16]); $SchedulerMonitorTable.columns.add($SchedulerMonitorCol);
+$SchedulerMonitorCol = New-Object system.Data.DataColumn timestamp,([long]); $SchedulerMonitorTable.columns.add($SchedulerMonitorCol);
+$SchedulerMonitorCol = New-Object system.Data.DataColumn user_mode_time,([long]); $SchedulerMonitorTable.columns.add($SchedulerMonitorCol);
+$SchedulerMonitorCol = New-Object system.Data.DataColumn working_set_delta,([long]); $SchedulerMonitorTable.columns.add($SchedulerMonitorCol);
+
+$Tables.Add($SchedulerMonitorTable);
+
+$ConnectivityTable = New-Object system.Data.DataTable 'ConnectivityRingBuffer';
+$ConnectivityCol = New-Object system.Data.DataColumn call_stack,([string]); $ConnectivityCol.MaxLength = 8000; $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn connection_id,([string]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn connection_peer_id,([string]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn exec_classifier_ms,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn find_login_ms,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn id,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn is_client,([bool]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn local_host,([string]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn local_port,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn login_task_enqueued_ms,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn login_trigger_and_resource_governor_processing_ms,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn logon_triggers_ms,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn network_reads_ms,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn network_writes_ms,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn os_error,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn remote_host,([string]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn remote_port,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn session_id,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn session_recover_ms,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn sni_consumer_error,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn sni_error,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn sni_provider,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn source,([string]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn ssl_enqueue_ms,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn ssl_net_reads_ms,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn ssl_net_writes_ms,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn ssl_processing_ms,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn ssl_secure_calls_ms,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn sspi_enqueue_ms,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn sspi_net_reads_ms,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn sspi_net_writes_ms,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn sspi_processing_ms,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn sspi_secure_calls_ms,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn state,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn tds_flags,([string]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn tds_input_buffer_bytes,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn tds_input_buffer_error,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn tds_output_buffer_error,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn timestamp,([long]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn total_login_time_ms,([int]); $ConnectivityTable.columns.add($ConnectivityCol);
+$ConnectivityCol = New-Object system.Data.DataColumn type,([string]); $ConnectivityTable.columns.add($ConnectivityCol);
+$Tables.Add($ConnectivityTable);
+
+$ErrorReportedTable = New-Object system.Data.DataTable 'ErrorReported';
+$ErrorCol = New-Object system.Data.DataColumn timestamp,([datetime]); $ErrorReportedTable.columns.add($ErrorCol);
+$ErrorCol = New-Object system.Data.DataColumn category,([string]); $ErrorReportedTable.columns.add($ErrorCol);
+$ErrorCol = New-Object system.Data.DataColumn destination,([string]); $ErrorReportedTable.columns.add($ErrorCol);
+$ErrorCol = New-Object system.Data.DataColumn error_number,([int]); $ErrorReportedTable.columns.add($ErrorCol);
+$ErrorCol = New-Object system.Data.DataColumn is_intercepted,([bool]); $ErrorReportedTable.columns.add($ErrorCol);
+$ErrorCol = New-Object system.Data.DataColumn message,([string]); $ErrorReportedTable.columns.add($ErrorCol);
+$ErrorCol = New-Object system.Data.DataColumn severity,([int]); $ErrorReportedTable.columns.add($ErrorCol);
+$ErrorCol = New-Object system.Data.DataColumn state,([int]); $ErrorReportedTable.columns.add($ErrorCol);
+$ErrorCol = New-Object system.Data.DataColumn user_defined,([bool]); $ErrorReportedTable.columns.add($ErrorCol);
+$ErrorCol = New-Object system.Data.DataColumn callstack,([string]); $ErrorReportedTable.columns.add($ErrorCol);
+$ErrorCol = New-Object system.Data.DataColumn database_id,([int]); $ErrorReportedTable.columns.add($ErrorCol);
+$ErrorCol = New-Object system.Data.DataColumn session_id,([int]); $ErrorReportedTable.columns.add($ErrorCol);
+$Tables.Add($ErrorReportedTable);
+
+$SecurityErrorTable = New-Object system.Data.DataTable 'SecurityErrorRingBuffer';
+$SecurityCol = New-Object system.Data.DataColumn api_name,([string]); $SecurityErrorTable.columns.add($SecurityCol);
+$SecurityCol = New-Object system.Data.DataColumn call_stack,([string]); $SecurityCol.MaxLength = 8000; $SecurityErrorTable.columns.add($SecurityCol);
+$SecurityCol = New-Object system.Data.DataColumn calling_api_name,([string]); $SecurityErrorTable.columns.add($SecurityCol);
+$SecurityCol = New-Object system.Data.DataColumn error_code,([int]); $SecurityErrorTable.columns.add($SecurityCol);
+$SecurityCol = New-Object system.Data.DataColumn id,([int]); $SecurityErrorTable.columns.add($SecurityCol);
+$SecurityCol = New-Object system.Data.DataColumn session_id,([int]); $SecurityErrorTable.columns.add($SecurityCol);
+$SecurityCol = New-Object system.Data.DataColumn timestamp,([long]); $SecurityErrorTable.columns.add($SecurityCol);
+$Tables.Add($SecurityErrorTable);
+
+$XmlDeadlockReportTable = New-Object system.Data.DataTable 'XmlDeadlockReport';
+$DeadlockCol = New-Object system.Data.DataColumn timestamp,([datetime]); $XmlDeadlockReportTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn victim_process_ids,([string]); $XmlDeadlockReportTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn process_count,([int]); $XmlDeadlockReportTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn resource_count,([int]); $XmlDeadlockReportTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn xml_report,([string]); $XmlDeadlockReportTable.columns.add($DeadlockCol);
+$Tables.Add($XmlDeadlockReportTable);
+
+$XmlDeadlockProcessTable = New-Object system.Data.DataTable 'XmlDeadlockProcess';
+$DeadlockCol = New-Object system.Data.DataColumn timestamp,([datetime]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn is_victim,([bool]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn process_id,([string]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn taskpriority,([int]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn logused,([long]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn waitresource,([string]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn waittime,([long]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn ownerId,([long]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn transactionname,([string]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn lasttranstarted,([string]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn XDES,([string]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn lockMode,([string]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn schedulerid,([int]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn kpid,([int]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn status,([string]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn spid,([int]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn sbid,([int]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn ecid,([int]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn priority,([int]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn trancount,([int]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn lastbatchstarted,([string]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn lastbatchcompleted,([string]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn lastattention,([string]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn clientapp,([string]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn hostname,([string]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn hostpid,([int]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn loginname,([string]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn isolationlevel,([string]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn xactid,([long]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn currentdb,([int]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn currentdbname,([string]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn lockTimeout,([long]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn clientoption1,([long]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn clientoption2,([long]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn execution_stack,([string]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn inputbuf,([string]); $XmlDeadlockProcessTable.columns.add($DeadlockCol);
+$Tables.Add($XmlDeadlockProcessTable);
+
+$XmlDeadlockResourceTable = New-Object system.Data.DataTable 'XmlDeadlockResource';
+$DeadlockCol = New-Object system.Data.DataColumn timestamp,([datetime]); $XmlDeadlockResourceTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn resource_type,([string]); $XmlDeadlockResourceTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn resource_id,([string]); $XmlDeadlockResourceTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn hobtid,([long]); $XmlDeadlockResourceTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn dbid,([int]); $XmlDeadlockResourceTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn objectname,([string]); $XmlDeadlockResourceTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn indexname,([string]); $XmlDeadlockResourceTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn id,([string]); $XmlDeadlockResourceTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn mode,([string]); $XmlDeadlockResourceTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn associatedObjectId,([long]); $XmlDeadlockResourceTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn owner_process_ids,([string]); $XmlDeadlockResourceTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn waiter_process_ids,([string]); $XmlDeadlockResourceTable.columns.add($DeadlockCol);
+$DeadlockCol = New-Object system.Data.DataColumn resource_xml,([string]); $XmlDeadlockResourceTable.columns.add($DeadlockCol);
+$Tables.Add($XmlDeadlockResourceTable);
+
+$AvailabilityGroupTable = New-Object system.Data.DataTable 'AvailabilityGroupHealth';
+$AvailabilityCol = New-Object system.Data.DataColumn timestamp,([datetime]); $AvailabilityGroupTable.columns.add($AvailabilityCol);
+$AvailabilityCol = New-Object system.Data.DataColumn component,([string]); $AvailabilityGroupTable.columns.add($AvailabilityCol);
+$AvailabilityCol = New-Object system.Data.DataColumn component_type,([string]); $AvailabilityGroupTable.columns.add($AvailabilityCol);
+$AvailabilityCol = New-Object system.Data.DataColumn creation_time,([string]); $AvailabilityGroupTable.columns.add($AvailabilityCol);
+$AvailabilityCol = New-Object system.Data.DataColumn state,([string]); $AvailabilityGroupTable.columns.add($AvailabilityCol);
+$AvailabilityCol = New-Object system.Data.DataColumn state_desc,([string]); $AvailabilityGroupTable.columns.add($AvailabilityCol);
+$AvailabilityCol = New-Object system.Data.DataColumn instance_name,([string]); $AvailabilityGroupTable.columns.add($AvailabilityCol);
+$AvailabilityCol = New-Object system.Data.DataColumn node_name,([string]); $AvailabilityGroupTable.columns.add($AvailabilityCol);
+$AvailabilityCol = New-Object system.Data.DataColumn resourceID,([string]); $AvailabilityGroupTable.columns.add($AvailabilityCol);
+$AvailabilityCol = New-Object system.Data.DataColumn leaseValid,([bool]); $AvailabilityGroupTable.columns.add($AvailabilityCol);
+$Tables.Add($AvailabilityGroupTable);
+
+$MemoryBrokerTable = New-Object system.Data.DataTable 'MemoryBrokerRingBuffer';
+$MemoryBrokerCol = New-Object system.Data.DataColumn timestamp,([datetime]); $MemoryBrokerTable.columns.add($MemoryBrokerCol);
+$MemoryBrokerCol = New-Object system.Data.DataColumn broker,([string]); $MemoryBrokerTable.columns.add($MemoryBrokerCol);
+$MemoryBrokerCol = New-Object system.Data.DataColumn call_stack,([string]); $MemoryBrokerCol.MaxLength = 8000; $MemoryBrokerTable.columns.add($MemoryBrokerCol);
+$MemoryBrokerCol = New-Object system.Data.DataColumn currently_allocated,([long]); $MemoryBrokerTable.columns.add($MemoryBrokerCol);
+$MemoryBrokerCol = New-Object system.Data.DataColumn currently_predicated,([long]); $MemoryBrokerTable.columns.add($MemoryBrokerCol);
+$MemoryBrokerCol = New-Object system.Data.DataColumn delta_time,([int]); $MemoryBrokerTable.columns.add($MemoryBrokerCol);
+$MemoryBrokerCol = New-Object system.Data.DataColumn id,([int]); $MemoryBrokerTable.columns.add($MemoryBrokerCol);
+$MemoryBrokerCol = New-Object system.Data.DataColumn memory_ratio,([long]); $MemoryBrokerTable.columns.add($MemoryBrokerCol);
+$MemoryBrokerCol = New-Object system.Data.DataColumn new_target,([long]); $MemoryBrokerTable.columns.add($MemoryBrokerCol);
+$MemoryBrokerCol = New-Object system.Data.DataColumn notification,([string]); $MemoryBrokerTable.columns.add($MemoryBrokerCol);
+$MemoryBrokerCol = New-Object system.Data.DataColumn overall,([long]); $MemoryBrokerTable.columns.add($MemoryBrokerCol);
+$MemoryBrokerCol = New-Object system.Data.DataColumn pool_metadata_id,([int]); $MemoryBrokerTable.columns.add($MemoryBrokerCol);
+$MemoryBrokerCol = New-Object system.Data.DataColumn previously_allocated,([long]); $MemoryBrokerTable.columns.add($MemoryBrokerCol);
+$MemoryBrokerCol = New-Object system.Data.DataColumn rate,([long]); $MemoryBrokerTable.columns.add($MemoryBrokerCol);
+$MemoryBrokerCol = New-Object system.Data.DataColumn ring_timestamp,([long]); $MemoryBrokerTable.columns.add($MemoryBrokerCol);
+$Tables.Add($MemoryBrokerTable);
+
+$ResourceMonitorTable = New-Object system.Data.DataTable 'ResourceMonitorRingBuffer';
+$ResourceMonitorCol = New-Object system.Data.DataColumn timestamp,([datetime]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn apply_high_pm,([string]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn apply_low_pm,([string]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn available_extended_virtual_address_space_kb,([long]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn available_page_file_kb,([long]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn available_physical_memory_kb,([long]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn available_virtual_address_space_kb,([long]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn awe_kb,([long]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn call_stack,([string]); $ResourceMonitorCol.MaxLength = 8000; $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn committed_kb,([long]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn id,([int]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn is_process_in_job,([bool]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn is_process_physical_memory_low,([bool]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn is_process_virtual_memory_low,([bool]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn is_system_physical_memory_high,([bool]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn is_system_physical_memory_low,([bool]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn job_object_limit_job_mem_kb,([long]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn job_object_limit_process_mem_kb,([long]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn memory_node_id,([int]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn memory_utilization_pct,([int]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn node_id,([int]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn notification,([string]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn pages_kb,([long]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn peak_job_memory_used_kb,([long]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn peak_process_memory_used_kb,([long]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn pool_indicators,([int]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn process_indicators,([int]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn reserved_kb,([long]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn revert_high_pm,([string]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn shared_committed_kb,([long]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn system_indicators,([int]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn target_kb,([long]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn ring_timestamp,([long]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn total_page_file_kb,([long]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn total_physical_memory_kb,([long]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$ResourceMonitorCol = New-Object system.Data.DataColumn total_virtual_address_space_kb,([long]); $ResourceMonitorTable.columns.add($ResourceMonitorCol);
+$Tables.Add($ResourceMonitorTable);
+
 foreach($xelfile in $FileNames)
 {
     Write-Progress -Activity "Reading in file" -CurrentOperation $xelfile
     $XEFile = Read-SqlXEvent -FileName $xelfile `
-    | Where-Object {($_.Name -eq "sp_server_diagnostics_component_result") -or ($_.Name -eq "component_health_result") -or ($_.Name -eq "wait_info")} 
+    | Where-Object {($_.Name -eq "sp_server_diagnostics_component_result") -or ($_.Name -eq "component_health_result") -or ($_.Name -eq "wait_info") -or ($_.Name -eq "wait_info_external") -or ($_.Name -eq "scheduler_monitor_system_health_ring_buffer_recorded") -or ($_.Name -eq "connectivity_ring_buffer_recorded") -or ($_.Name -eq "error_reported") -or ($_.Name -eq "security_error_ring_buffer_recorded") -or ($_.Name -eq "xml_deadlock_report")}
 
     Write-Progress -Activity "Reading in file" -CurrentOperation $xelfile -PercentComplete 100 -Completed
-    $IOCount = 0; $QPCount = 0; $ResCount = 0; $SysCount = 0; $WaitCount = 0; $OthCount = 0;
-
+    $IOCount = 0; $QPCount = 0; $ResCount = 0; $SysCount = 0; $WaitCount = 0; $SchedulerMonitorCount = 0; $ConnectivityCount = 0; $ErrorReportedCount = 0; $SecurityErrorCount = 0; $XmlDeadlockCount = 0; $AvailabilityGroupCount = 0; $MemoryBrokerCount = 0; $ResourceMonitorCount = 0; $OthCount = 0;
      $entryCount = $XEFile.Count;
 
      if ($entryCount -lt 1)
@@ -301,17 +573,171 @@ foreach($xelfile in $FileNames)
         $ctr++;
 
         $entryTimestampUTC = $entry.Timestamp.ToUniversalTime().DateTime;
-        if($entry.Name -eq "wait_info")
+        if($entry.Name -eq "scheduler_monitor_system_health_ring_buffer_recorded")
+        {
+            $schedulerMonitorRow = $SchedulerMonitorTable.NewRow();
+            $schedulerMonitorRow.call_stack = $entry.Fields["call_stack"] ?? [System.DBNull]::Value;
+            $schedulerMonitorRow.id = $entry.Fields["id"] ?? [System.DBNull]::Value;
+            $schedulerMonitorRow.kernel_mode_time = $entry.Fields["kernel_mode_time"] ?? [System.DBNull]::Value;
+            $schedulerMonitorRow.memory_utilization = $entry.Fields["memory_utilization"] ?? [System.DBNull]::Value;
+            $schedulerMonitorRow.page_faults = $entry.Fields["page_faults"] ?? [System.DBNull]::Value;
+            $schedulerMonitorRow.process_utilization = $entry.Fields["process_utilization"] ?? [System.DBNull]::Value;
+            $schedulerMonitorRow.system_idle = $entry.Fields["system_idle"] ?? [System.DBNull]::Value;
+            $schedulerMonitorRow.timestamp = $entry.Fields["timestamp"] ?? [System.DBNull]::Value;
+            $schedulerMonitorRow.user_mode_time = $entry.Fields["user_mode_time"] ?? [System.DBNull]::Value;
+            $schedulerMonitorRow.working_set_delta = $entry.Fields["working_set_delta"] ?? [System.DBNull]::Value;
+            $SchedulerMonitorTable.Rows.Add($schedulerMonitorRow);
+
+            $SchedulerMonitorCount++;
+        }
+        elseif($entry.Name -eq "connectivity_ring_buffer_recorded")
+        {
+            $connectivityRow = $ConnectivityTable.NewRow();
+            $connectivityFields = @('call_stack','exec_classifier_ms','find_login_ms','id','is_client','local_host','local_port','login_task_enqueued_ms','login_trigger_and_resource_governor_processing_ms','logon_triggers_ms','network_reads_ms','network_writes_ms','os_error','remote_host','remote_port','session_id','session_recover_ms','sni_consumer_error','sni_error','sni_provider','source','ssl_enqueue_ms','ssl_net_reads_ms','ssl_net_writes_ms','ssl_processing_ms','ssl_secure_calls_ms','sspi_enqueue_ms','sspi_net_reads_ms','sspi_net_writes_ms','sspi_processing_ms','sspi_secure_calls_ms','state','tds_flags','tds_input_buffer_bytes','tds_input_buffer_error','tds_output_buffer_error','timestamp','total_login_time_ms','type');
+            foreach($field in $connectivityFields)
+            {
+                $connectivityRow[$field] = $entry.Fields[$field] ?? [System.DBNull]::Value;
+            }
+            $connectivityRow.connection_id = if($null -eq $entry.Fields['connection_id']) {[System.DBNull]::Value} else {$entry.Fields['connection_id'].ToString()};
+            $connectivityRow.connection_peer_id = if($null -eq $entry.Fields['connection_peer_id']) {[System.DBNull]::Value} else {$entry.Fields['connection_peer_id'].ToString()};
+            $ConnectivityTable.Rows.Add($connectivityRow);
+            $ConnectivityCount++;
+        }
+        elseif($entry.Name -eq "error_reported")
+        {
+            $errorRow = $ErrorReportedTable.NewRow();
+            $errorRow.timestamp = $entryTimestampUTC;
+            $errorRow.category = $entry.Fields['category'] ?? [System.DBNull]::Value;
+            $errorRow.destination = $entry.Fields['destination'] ?? [System.DBNull]::Value;
+            $errorRow.error_number = $entry.Fields['error_number'] ?? [System.DBNull]::Value;
+            $errorRow.is_intercepted = $entry.Fields['is_intercepted'] ?? [System.DBNull]::Value;
+            $errorRow.message = $entry.Fields['message'] ?? [System.DBNull]::Value;
+            $errorRow.severity = $entry.Fields['severity'] ?? [System.DBNull]::Value;
+            $errorRow.state = $entry.Fields['state'] ?? [System.DBNull]::Value;
+            $errorRow.user_defined = $entry.Fields['user_defined'] ?? [System.DBNull]::Value;
+            $errorRow.callstack = $entry.Actions['callstack'] ?? [System.DBNull]::Value;
+            $errorRow.database_id = $entry.Actions['database_id'] ?? [System.DBNull]::Value;
+            $errorRow.session_id = $entry.Actions['session_id'] ?? [System.DBNull]::Value;
+            $ErrorReportedTable.Rows.Add($errorRow);
+            $ErrorReportedCount++;
+        }
+        elseif($entry.Name -eq "security_error_ring_buffer_recorded")
+        {
+            $securityErrorCode = [uint32]($entry.Fields['error_code'] ?? 0);
+            if($securityErrorCode -ne [uint32]3221225534)
+            {
+                $securityRow = $SecurityErrorTable.NewRow();
+                $securityRow.api_name = $entry.Fields['api_name'] ?? [System.DBNull]::Value;
+                $securityRow.call_stack = $entry.Fields['call_stack'] ?? [System.DBNull]::Value;
+                $securityRow.calling_api_name = $entry.Fields['calling_api_name'] ?? [System.DBNull]::Value;
+                $securityRow.error_code = [int32]$securityErrorCode;
+                $securityRow.id = $entry.Fields['id'] ?? [System.DBNull]::Value;
+                $securityRow.session_id = $entry.Fields['session_id'] ?? [System.DBNull]::Value;
+                $securityRow.timestamp = $entry.Fields['timestamp'] ?? [System.DBNull]::Value;
+                $SecurityErrorTable.Rows.Add($securityRow);
+                $SecurityErrorCount++;
+            }
+        }
+        elseif($entry.Name -eq "xml_deadlock_report")
+        {
+            $deadlockXml = [xml]$entry.Fields['xml_report'];
+            $victimIds = @($deadlockXml.deadlock.'victim-list'.victimProcess | ForEach-Object { $_.id });
+            $processNodes = @($deadlockXml.deadlock.'process-list'.process);
+            $resourceNodes = @($deadlockXml.deadlock.'resource-list'.ChildNodes | Where-Object {$_.NodeType -eq [System.Xml.XmlNodeType]::Element});
+
+            $deadlockReportRow = $XmlDeadlockReportTable.NewRow();
+            $deadlockReportRow.timestamp = $entryTimestampUTC;
+            $deadlockReportRow.victim_process_ids = $victimIds -join ',';
+            $deadlockReportRow.process_count = $processNodes.Count;
+            $deadlockReportRow.resource_count = $resourceNodes.Count;
+            $deadlockReportRow.xml_report = $entry.Fields['xml_report'] ?? [System.DBNull]::Value;
+            $XmlDeadlockReportTable.Rows.Add($deadlockReportRow);
+
+            foreach($processNode in $processNodes)
+            {
+                $processId = Get-XmlAttributeValue -Element $processNode -Name 'id';
+                $executionStackFrames = @($processNode.executionStack.frame | ForEach-Object {
+                    $frameText = Get-XmlAttributeValue -Element $_ -Name 'procname';
+                    $frameText += ' line=' + (Get-XmlAttributeValue -Element $_ -Name 'line');
+                    $frameText += ' sql=' + $_.InnerText;
+                    $frameText
+                });
+
+                $processRow = $XmlDeadlockProcessTable.NewRow();
+                $processRow.timestamp = $entryTimestampUTC;
+                $processRow.is_victim = $victimIds -contains $processId;
+                $processRow.process_id = $processId ?? [System.DBNull]::Value;
+                $processRow.taskpriority = (Get-XmlAttributeValue -Element $processNode -Name 'taskpriority') ?? [System.DBNull]::Value;
+                $processRow.logused = (Get-XmlAttributeValue -Element $processNode -Name 'logused') ?? [System.DBNull]::Value;
+                $processRow.waitresource = (Get-XmlAttributeValue -Element $processNode -Name 'waitresource') ?? [System.DBNull]::Value;
+                $processRow.waittime = (Get-XmlAttributeValue -Element $processNode -Name 'waittime') ?? [System.DBNull]::Value;
+                $processRow.ownerId = (Get-XmlAttributeValue -Element $processNode -Name 'ownerId') ?? [System.DBNull]::Value;
+                $processRow.transactionname = (Get-XmlAttributeValue -Element $processNode -Name 'transactionname') ?? [System.DBNull]::Value;
+                $processRow.lasttranstarted = (Get-XmlAttributeValue -Element $processNode -Name 'lasttranstarted') ?? [System.DBNull]::Value;
+                $processRow.XDES = (Get-XmlAttributeValue -Element $processNode -Name 'XDES') ?? [System.DBNull]::Value;
+                $processRow.lockMode = (Get-XmlAttributeValue -Element $processNode -Name 'lockMode') ?? [System.DBNull]::Value;
+                $processRow.schedulerid = (Get-XmlAttributeValue -Element $processNode -Name 'schedulerid') ?? [System.DBNull]::Value;
+                $processRow.kpid = (Get-XmlAttributeValue -Element $processNode -Name 'kpid') ?? [System.DBNull]::Value;
+                $processRow.status = (Get-XmlAttributeValue -Element $processNode -Name 'status') ?? [System.DBNull]::Value;
+                $processRow.spid = (Get-XmlAttributeValue -Element $processNode -Name 'spid') ?? [System.DBNull]::Value;
+                $processRow.sbid = (Get-XmlAttributeValue -Element $processNode -Name 'sbid') ?? [System.DBNull]::Value;
+                $processRow.ecid = (Get-XmlAttributeValue -Element $processNode -Name 'ecid') ?? [System.DBNull]::Value;
+                $processRow.priority = (Get-XmlAttributeValue -Element $processNode -Name 'priority') ?? [System.DBNull]::Value;
+                $processRow.trancount = (Get-XmlAttributeValue -Element $processNode -Name 'trancount') ?? [System.DBNull]::Value;
+                $processRow.lastbatchstarted = (Get-XmlAttributeValue -Element $processNode -Name 'lastbatchstarted') ?? [System.DBNull]::Value;
+                $processRow.lastbatchcompleted = (Get-XmlAttributeValue -Element $processNode -Name 'lastbatchcompleted') ?? [System.DBNull]::Value;
+                $processRow.lastattention = (Get-XmlAttributeValue -Element $processNode -Name 'lastattention') ?? [System.DBNull]::Value;
+                $processRow.clientapp = (Get-XmlAttributeValue -Element $processNode -Name 'clientapp') ?? [System.DBNull]::Value;
+                $processRow.hostname = (Get-XmlAttributeValue -Element $processNode -Name 'hostname') ?? [System.DBNull]::Value;
+                $processRow.hostpid = (Get-XmlAttributeValue -Element $processNode -Name 'hostpid') ?? [System.DBNull]::Value;
+                $processRow.loginname = (Get-XmlAttributeValue -Element $processNode -Name 'loginname') ?? [System.DBNull]::Value;
+                $processRow.isolationlevel = (Get-XmlAttributeValue -Element $processNode -Name 'isolationlevel') ?? [System.DBNull]::Value;
+                $processRow.xactid = (Get-XmlAttributeValue -Element $processNode -Name 'xactid') ?? [System.DBNull]::Value;
+                $processRow.currentdb = (Get-XmlAttributeValue -Element $processNode -Name 'currentdb') ?? [System.DBNull]::Value;
+                $processRow.currentdbname = (Get-XmlAttributeValue -Element $processNode -Name 'currentdbname') ?? [System.DBNull]::Value;
+                $processRow.lockTimeout = (Get-XmlAttributeValue -Element $processNode -Name 'lockTimeout') ?? [System.DBNull]::Value;
+                $processRow.clientoption1 = (Get-XmlAttributeValue -Element $processNode -Name 'clientoption1') ?? [System.DBNull]::Value;
+                $processRow.clientoption2 = (Get-XmlAttributeValue -Element $processNode -Name 'clientoption2') ?? [System.DBNull]::Value;
+                $processRow.execution_stack = if($executionStackFrames.Count -eq 0) {[System.DBNull]::Value} else {$executionStackFrames -join "`n"};
+                $processRow.inputbuf = if($null -eq $processNode.inputbuf) {[System.DBNull]::Value} elseif([string]::IsNullOrEmpty([string]$processNode.inputbuf.InnerText)) {[System.DBNull]::Value} else {[string]$processNode.inputbuf.InnerText};
+                $XmlDeadlockProcessTable.Rows.Add($processRow);
+            }
+
+            foreach($resourceNode in $resourceNodes)
+            {
+                $ownerIds = @($resourceNode.'owner-list'.owner | ForEach-Object { Get-XmlAttributeValue -Element $_ -Name 'id' });
+                $waiterIds = @($resourceNode.'waiter-list'.waiter | ForEach-Object { Get-XmlAttributeValue -Element $_ -Name 'id' });
+
+                $resourceRow = $XmlDeadlockResourceTable.NewRow();
+                $resourceRow.timestamp = $entryTimestampUTC;
+                $resourceRow.resource_type = $resourceNode.Name;
+                $resourceRow.resource_id = (Get-XmlAttributeValue -Element $resourceNode -Name 'id') ?? [System.DBNull]::Value;
+                $resourceRow.hobtid = (Get-XmlAttributeValue -Element $resourceNode -Name 'hobtid') ?? [System.DBNull]::Value;
+                $resourceRow.dbid = (Get-XmlAttributeValue -Element $resourceNode -Name 'dbid') ?? [System.DBNull]::Value;
+                $resourceRow.objectname = (Get-XmlAttributeValue -Element $resourceNode -Name 'objectname') ?? [System.DBNull]::Value;
+                $resourceRow.indexname = (Get-XmlAttributeValue -Element $resourceNode -Name 'indexname') ?? [System.DBNull]::Value;
+                $resourceRow.id = (Get-XmlAttributeValue -Element $resourceNode -Name 'id') ?? [System.DBNull]::Value;
+                $resourceRow.mode = (Get-XmlAttributeValue -Element $resourceNode -Name 'mode') ?? [System.DBNull]::Value;
+                $resourceRow.associatedObjectId = (Get-XmlAttributeValue -Element $resourceNode -Name 'associatedObjectId') ?? [System.DBNull]::Value;
+                $resourceRow.owner_process_ids = $ownerIds -join ',';
+                $resourceRow.waiter_process_ids = $waiterIds -join ',';
+                $resourceRow.resource_xml = $resourceNode.OuterXml;
+                $XmlDeadlockResourceTable.Rows.Add($resourceRow);
+            }
+
+            $XmlDeadlockCount++;
+        }
+        elseif($entry.Name -eq "wait_info" -or $entry.Name -eq "wait_info_external")
         {
             $waitRow = $WaitTable.NewRow();
             $waitRow.timestamp = $entryTimestampUTC;
-            $waitRow.wait_type = $entry.Fields["wait_type"];
-            $waitRow.duration = $entry.Fields["duration"];
-            $waitRow.signal_duration = $entry.Fields["signal_duration"];
-            $waitRow.wait_resource = $entry.Fields["wait_resource"];
-            $waitRow.session_id = $entry.Actions["session_id"];
-            $waitRow.opcode = $entry.Fields["opcode"];
-            $waitRow.callstack_rva = $entry.Actions["callstack_rva"] ?? [System.DBNull]::Value;
+            $waitRow.wait_type = $entry.Fields["wait_type"] ?? [System.DBNull]::Value;
+            $waitRow.duration = $entry.Fields["duration"] ?? [System.DBNull]::Value;
+            $waitRow.signal_duration = $entry.Fields["signal_duration"] ?? [System.DBNull]::Value;
+            $waitRow.wait_resource = $entry.Fields["wait_resource"] ?? [System.DBNull]::Value;
+            $waitRow.session_id = $entry.Actions["session_id"] ?? [System.DBNull]::Value;
+            $waitRow.opcode = $entry.Fields["opcode"] ?? [System.DBNull]::Value;
+            $waitRow.callstack_rva = $entry.Actions["callstack_rva"] ?? $entry.Actions["callstack"] ?? [System.DBNull]::Value;
             $WaitTable.Rows.Add($waitRow);
 
             $WaitCount++;
@@ -354,14 +780,15 @@ foreach($xelfile in $FileNames)
                     # Summary Stats
                     $statRow = $QPStatsTable.NewRow();
                     $statRow.timestamp = $entryTimestampUTC;
-                    $statRow.maxWorkers = $xml.queryProcessing.Attributes["maxWorkers"].Value ?? [System.DBNull]::Value;
-                    $statRow.workersCreated = $xml.queryProcessing.Attributes["workersCreated"].Value ?? [System.DBNull]::Value;
-                    $statRow.tasksCompletedWithinInterval = $xml.queryProcessing.Attributes["tasksCompletedWithinInterval"].Value ?? [System.DBNull]::Value;
-                    $statRow.pendingTasks = $xml.queryProcessing.Attributes["pendingTasks"].Value ?? [System.DBNull]::Value;
-                    $statRow.oldestPendingTaskWaitingTime = $xml.queryProcessing.Attributes["oldestPendingTaskWaitingTime"].Value ?? [System.DBNull]::Value;
+                    $statRow.maxWorkers = (Get-XmlAttributeValue -Element $xml.queryProcessing -Name 'maxWorkers') ?? [System.DBNull]::Value;
+                    $statRow.workersIdle = (Get-XmlAttributeValue -Element $xml.queryProcessing -Name 'workersIdle') ?? [System.DBNull]::Value;
+                    $statRow.workersCreated = (Get-XmlAttributeValue -Element $xml.queryProcessing -Name 'workersCreated') ?? [System.DBNull]::Value;
+                    $statRow.tasksCompletedWithinInterval = (Get-XmlAttributeValue -Element $xml.queryProcessing -Name 'tasksCompletedWithinInterval') ?? [System.DBNull]::Value;
+                    $statRow.pendingTasks = (Get-XmlAttributeValue -Element $xml.queryProcessing -Name 'pendingTasks') ?? [System.DBNull]::Value;
+                    $statRow.oldestPendingTaskWaitingTime = (Get-XmlAttributeValue -Element $xml.queryProcessing -Name 'oldestPendingTaskWaitingTime') ?? [System.DBNull]::Value;
                     $statRow.hasUnresolvableDeadlockOccurred = if($null -eq $xml.hasUnresolvableDeadlockOccurred) {[System.DBNull]::Value} else {(ConvertTo-Bool $xml.hasUnresolvableDeadlockOccurred.ToString().Replace('>','').Replace('<',''))} ;
-                    $statRow.hasDeadlockedSchedulersOccurred = $xml.queryProcessing.Attributes["hasDeadlockedSchedulersOccurred"].Value ?? [System.DBNull]::Value;
-                    $statRow.trackingNonYieldingScheduler = $xml.queryProcessing.Attributes["trackingNonYieldingScheduler"].Value ?? [System.DBNull]::Value;
+                    $statRow.hasDeadlockedSchedulersOccurred = (Get-XmlAttributeValue -Element $xml.queryProcessing -Name 'hasDeadlockedSchedulersOccurred') ?? [System.DBNull]::Value;
+                    $statRow.trackingNonYieldingScheduler = (Get-XmlAttributeValue -Element $xml.queryProcessing -Name 'trackingNonYieldingScheduler') ?? [System.DBNull]::Value;
                     $QPStatsTable.Rows.Add($statRow);
 
                     # Waits
@@ -461,7 +888,7 @@ foreach($xelfile in $FileNames)
                             $blockRow.blockedkpid = $blockedProc.kpid ?? [System.DBNull]::Value;
                             $blockRow.blockedspid = $blockedProc.spid ?? [System.DBNull]::Value;
                             $blockRow.blockedsbid = $blockedProc.sbid ?? [System.DBNull]::Value;
-                            $blockRow.blockedecid = $blockedProc.ecid ?? [System.DBNULL]::Value;
+                            $blockRow.blockedecid = $blockedProc.ecid ?? [System.DBNull]::Value;
                             $blockRow.blockedclientapp = $blockedProc.clientapp ?? [System.DBNull]::Value;
                             $blockRow.blockedhostname = $blockedProc.hostname ?? [System.DBNull]::Value;
                             $blockRow.blockedhostpid = $blockedProc.hostpid ?? [System.DBNull]::Value;
@@ -510,10 +937,11 @@ foreach($xelfile in $FileNames)
                 
                     $statRow = $ResStatsTable.NewRow();
                     $statRow.timestamp = $entryTimestampUTC;
-                    $statRow.lastNotification = $xml.resource.Attributes["lastNotification"].Value ?? [System.DBNull]::Value;
-                    $statRow.outOfMemoryExceptions = $xml.resource.Attributes["outOfMemoryExceptions"].Value ?? [System.DBNull]::Value;
-                    $statRow.isAnyPoolOutOfMemory = if($null -eq $xml.resource.Attributes["isAnyPoolOutOfMemory"].Value) {[System.DBNull]::Value} else {(ConvertTo-Bool $xml.resource.Attributes["isAnyPoolOutOfMemory"].Value.Replace('>','').Replace('<',''))} ;
-                    $statRow.processOutOfMemoryPeriod = $xml.resource.Attributes["processOutOfMemoryPeriod"].Value ?? [System.DBNull]::Value;
+                    $statRow.lastNotification = (Get-XmlAttributeValue -Element $xml.resource -Name 'lastNotification') ?? [System.DBNull]::Value;
+                    $statRow.outOfMemoryExceptions = (Get-XmlAttributeValue -Element $xml.resource -Name 'outOfMemoryExceptions') ?? [System.DBNull]::Value;
+                    $isAnyPoolOutOfMemory = (Get-XmlAttributeValue -Element $xml.resource -Name 'isAnyPoolOutOfMemory');
+                    $statRow.isAnyPoolOutOfMemory = if([string]::IsNullOrEmpty($isAnyPoolOutOfMemory)) {[System.DBNull]::Value} else {(ConvertTo-Bool $isAnyPoolOutOfMemory)};
+                    $statRow.processOutOfMemoryPeriod = (Get-XmlAttributeValue -Element $xml.resource -Name 'processOutOfMemoryPeriod') ?? [System.DBNull]::Value;
                     $ResStatsTable.Rows.Add($statRow);
 
                     $memRow = $ResMemReportTable.NewRow();
@@ -521,8 +949,8 @@ foreach($xelfile in $FileNames)
 
                     foreach($entry in $xml.resource.memoryReport.entry)
                     {
-                        $attr = $entry.Attributes["description"].Value;
-                        $val = $entry.Attributes["value"].Value ?? [System.DBNull]::Value;
+                        $attr = Get-XmlAttributeValue -Element $entry -Name 'description';
+                        $val = (Get-XmlAttributeValue -Element $entry -Name 'value') ?? [System.DBNull]::Value;
                         switch($attr)
                         {
                             "Available Physical Memory"
@@ -665,27 +1093,160 @@ foreach($xelfile in $FileNames)
                     
                     $ResMemReportTable.Rows.Add($memRow);
                 }
+                '6ERZP7ZDQ522AG'
+                {
+                    $availabilityRow = $AvailabilityGroupTable.NewRow();
+                    $availabilityRow.timestamp = $entryTimestampUTC;
+                    $availabilityRow.component = $entry.Fields['component'] ?? [System.DBNull]::Value;
+                    $availabilityRow.component_type = $entry.Fields['component_type'] ?? [System.DBNull]::Value;
+                    $availabilityRow.creation_time = $entry.Fields['creation_time'] ?? [System.DBNull]::Value;
+                    $availabilityRow.state = $entry.Fields['state'] ?? [System.DBNull]::Value;
+                    $availabilityRow.state_desc = $entry.Fields['state_desc'] ?? [System.DBNull]::Value;
+                    $availabilityRow.instance_name = $entry.Fields['instance_name'] ?? [System.DBNull]::Value;
+                    $availabilityRow.node_name = $entry.Fields['node_name'] ?? [System.DBNull]::Value;
+                    $availabilityRow.resourceID = (Get-XmlAttributeValue -Element $xml.availabilityGroup -Name 'resourceID') ?? [System.DBNull]::Value;
+                    $leaseValid = Get-XmlAttributeValue -Element $xml.availabilityGroup -Name 'leaseValid';
+                    $availabilityRow.leaseValid = if([string]::IsNullOrEmpty($leaseValid)) {[System.DBNull]::Value} else {(ConvertTo-Bool $leaseValid)};
+                    $AvailabilityGroupTable.Rows.Add($availabilityRow);
+                    $AvailabilityGroupCount++;
+                }
+                'EVENTS'
+                {
+                    foreach($session in @($xml.events.session))
+                    {
+                        foreach($ring in @($session.RingBufferTarget))
+                        {
+                            foreach($nestedEvent in @($ring.event))
+                            {
+                                switch([string]$nestedEvent.name)
+                                {
+                                    'connectivity_ring_buffer_recorded'
+                                    {
+                                        $nestedRow = $ConnectivityTable.NewRow();
+                                        $nestedFields = @('call_stack','exec_classifier_ms','find_login_ms','id','is_client','local_host','local_port','login_task_enqueued_ms','login_trigger_and_resource_governor_processing_ms','logon_triggers_ms','network_reads_ms','network_writes_ms','os_error','remote_host','remote_port','session_id','session_recover_ms','sni_consumer_error','sni_error','sni_provider','source','ssl_enqueue_ms','ssl_net_reads_ms','ssl_net_writes_ms','ssl_processing_ms','ssl_secure_calls_ms','sspi_enqueue_ms','sspi_net_reads_ms','sspi_net_writes_ms','sspi_processing_ms','sspi_secure_calls_ms','state','tds_flags','tds_input_buffer_bytes','tds_input_buffer_error','tds_output_buffer_error','timestamp','total_login_time_ms','type');
+                                        foreach($field in $nestedFields)
+                                        {
+                                            $value = Get-NestedXeFieldValue -EventElement $nestedEvent -Name $field;
+                                            $nestedRow[$field] = if($null -eq $value) {[System.DBNull]::Value} elseif($field -eq 'is_client') {(ConvertTo-Bool $value)} else {$value};
+                                        }
+                                        $nestedGuid = Get-NestedXeFieldValue -EventElement $nestedEvent -Name 'connection_id';
+                                        $nestedPeerGuid = Get-NestedXeFieldValue -EventElement $nestedEvent -Name 'connection_peer_id';
+                                        $nestedRow.connection_id = if([string]::IsNullOrEmpty($nestedGuid)) {[System.DBNull]::Value} else {$nestedGuid};
+                                        $nestedRow.connection_peer_id = if([string]::IsNullOrEmpty($nestedPeerGuid)) {[System.DBNull]::Value} else {$nestedPeerGuid};
+                                        $ConnectivityTable.Rows.Add($nestedRow);
+                                        $ConnectivityCount++;
+                                    }
+                                    'error_reported'
+                                    {
+                                        $nestedErrorRow = $ErrorReportedTable.NewRow();
+                                        $nestedErrorRow.timestamp = $entryTimestampUTC;
+                                        $nestedErrorFields = @('category','destination','error_number','is_intercepted','message','severity','state','user_defined');
+                                        foreach($field in $nestedErrorFields)
+                                        {
+                                            $value = Get-NestedXeFieldValue -EventElement $nestedEvent -Name $field;
+                                            $nestedErrorRow[$field] = if($null -eq $value) {[System.DBNull]::Value} elseif($field -eq 'is_intercepted' -or $field -eq 'user_defined') {(ConvertTo-Bool $value)} else {$value};
+                                        }
+                                        $nestedErrorRow.callstack = [System.DBNull]::Value;
+                                        $nestedErrorRow.database_id = [System.DBNull]::Value;
+                                        $nestedErrorRow.session_id = [System.DBNull]::Value;
+                                        $ErrorReportedTable.Rows.Add($nestedErrorRow);
+                                        $ErrorReportedCount++;
+                                    }
+                                    'scheduler_monitor_system_health_ring_buffer_recorded'
+                                    {
+                                        $nestedSchedulerRow = $SchedulerMonitorTable.NewRow();
+                                        foreach($field in @('call_stack','id','kernel_mode_time','memory_utilization','page_faults','process_utilization','system_idle','timestamp','user_mode_time','working_set_delta'))
+                                        {
+                                            $value = Get-NestedXeFieldValue -EventElement $nestedEvent -Name $field;
+                                            $nestedSchedulerRow[$field] = if($null -eq $value) {[System.DBNull]::Value} else {$value};
+                                        }
+                                        $SchedulerMonitorTable.Rows.Add($nestedSchedulerRow);
+                                        $SchedulerMonitorCount++;
+                                    }
+                                    'security_error_ring_buffer_recorded'
+                                    {
+                                        $nestedCode = Get-NestedXeFieldValue -EventElement $nestedEvent -Name 'error_code';
+                                        if(-not [string]::IsNullOrEmpty($nestedCode) -and [uint32]$nestedCode -ne [uint32]3221225534)
+                                        {
+                                            $nestedSecurityRow = $SecurityErrorTable.NewRow();
+                                            foreach($field in @('api_name','call_stack','calling_api_name','error_code','id','session_id','timestamp'))
+                                            {
+                                                $value = Get-NestedXeFieldValue -EventElement $nestedEvent -Name $field;
+                                                $nestedSecurityRow[$field] = if($null -eq $value) {[System.DBNull]::Value} else {$value};
+                                            }
+                                            $SecurityErrorTable.Rows.Add($nestedSecurityRow);
+                                            $SecurityErrorCount++;
+                                        }
+                                    }
+                                    'memory_broker_ring_buffer_recorded'
+                                    {
+                                        $memoryBrokerRow = $MemoryBrokerTable.NewRow();
+                                        $memoryBrokerRow.timestamp = $entryTimestampUTC;
+                                        foreach($field in @('broker','call_stack','currently_allocated','currently_predicated','delta_time','id','memory_ratio','new_target','notification','overall','pool_metadata_id','previously_allocated','rate','timestamp'))
+                                        {
+                                            $value = Get-NestedXeFieldValue -EventElement $nestedEvent -Name $field;
+                                            if($field -eq 'timestamp')
+                                            {
+                                                $memoryBrokerRow.ring_timestamp = if($null -eq $value) {[System.DBNull]::Value} else {$value};
+                                            }
+                                            else
+                                            {
+                                                $memoryBrokerRow[$field] = if($null -eq $value) {[System.DBNull]::Value} else {$value};
+                                            }
+                                        }
+                                        $MemoryBrokerTable.Rows.Add($memoryBrokerRow);
+                                        $MemoryBrokerCount++;
+                                    }
+                                    'resource_monitor_ring_buffer_recorded'
+                                    {
+                                        $resourceMonitorRow = $ResourceMonitorTable.NewRow();
+                                        $resourceMonitorRow.timestamp = $entryTimestampUTC;
+                                        foreach($field in @('apply_high_pm','apply_low_pm','available_extended_virtual_address_space_kb','available_page_file_kb','available_physical_memory_kb','available_virtual_address_space_kb','awe_kb','call_stack','committed_kb','id','is_process_in_job','is_process_physical_memory_low','is_process_virtual_memory_low','is_system_physical_memory_high','is_system_physical_memory_low','job_object_limit_job_mem_kb','job_object_limit_process_mem_kb','memory_node_id','memory_utilization_pct','node_id','notification','pages_kb','peak_job_memory_used_kb','peak_process_memory_used_kb','pool_indicators','process_indicators','reserved_kb','revert_high_pm','shared_committed_kb','system_indicators','target_kb','timestamp','total_page_file_kb','total_physical_memory_kb','total_virtual_address_space_kb'))
+                                        {
+                                            $value = Get-NestedXeFieldValue -EventElement $nestedEvent -Name $field;
+                                            if($field -eq 'timestamp')
+                                            {
+                                                $resourceMonitorRow.ring_timestamp = if($null -eq $value) {[System.DBNull]::Value} else {$value};
+                                            }
+                                            elseif($field -like 'is_*')
+                                            {
+                                                $resourceMonitorRow[$field] = if($null -eq $value) {[System.DBNull]::Value} else {(ConvertTo-Bool $value)};
+                                            }
+                                            else
+                                            {
+                                                $resourceMonitorRow[$field] = if($null -eq $value) {[System.DBNull]::Value} else {$value};
+                                            }
+                                        }
+                                        $ResourceMonitorTable.Rows.Add($resourceMonitorRow);
+                                        $ResourceMonitorCount++;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 'SYSTEM'
                 {
                     $SysCount++;
                 
                     $sysRow = $SysTable.NewRow();
                     $sysRow.Timestamp = $entryTimestampUTC;
-                    $sysRow.spinlockBackoffs = $xml.system.Attributes["spinlockBackoffs"].Value ?? [System.DBNull]::Value;
-                    $sysRow.sickSpinlockType = $xml.system.Attributes["sickSpinlockType"].Value ?? [System.DBNull]::Value;
-                    $sysRow.sickSpinlockTypeAfterAv = $xml.system.Attributes["sickSpinlockTypeAfterAv"].Value ?? [System.DBNull]::Value;
-                    $sysRow.latchWarnings = $xml.system.Attributes["latchWarnings"].Value ?? [System.DBNull]::Value;
-                    $sysRow.isAccessViolationOccurred = (ConvertTo-Bool $xml.system.Attributes["isAccessViolationOccurred"].Value.ToString().Replace('<','').Replace('>','')) ?? [System.DBNull]::Value;
-                    $sysRow.writeAccessViolationCount = $xml.system.Attributes["writeAccessViolationCount"].Value ?? [System.DBNull]::Value;
-                    $sysRow.totalDumpRequests = $xml.system.Attributes["totalDumpRequests"].Value ?? [System.DBNull]::Value;
-                    $sysRow.intervalDumpRequests = $xml.system.Attributes["intervalDumpRequests"].Value ?? [System.DBNull]::Value;
-                    $sysRow.nonYieldingTasksReported = $xml.system.Attributes["nonYieldingTasksReported"].Value ?? [System.DBNull]::Value;
-                    $sysRow.pageFaults = $xml.system.Attributes["pageFaults"].Value ?? [System.DBNull]::Value;
-                    $sysRow.systemCpuUtilization = $xml.system.Attributes["systemCpuUtilization"].Value ?? [System.DBNull]::Value;
-                    $sysRow.sqlCpuUtilization = $xml.system.Attributes["sqlCpuUtilization"].Value ?? [System.DBNull]::Value;
-                    $sysRow.BadPagesDetected = $xml.system.Attributes["BadPagesDetected"].Value ?? [System.DBNull]::Value;
-                    $sysRow.BadPagesFixed = $xml.system.Attributes["BadPagesFixed"].Value ?? [System.DBNull]::Value;
-                    $sysRow.LastBadPageAddress = $xml.system.Attributes["LastBadPageAddress"].Value ?? [System.DBNull]::Value;
+                    $sysRow.spinlockBackoffs = (Get-XmlAttributeValue -Element $xml.system -Name 'spinlockBackoffs') ?? [System.DBNull]::Value;
+                    $sysRow.sickSpinlockType = (Get-XmlAttributeValue -Element $xml.system -Name 'sickSpinlockType') ?? [System.DBNull]::Value;
+                    $sysRow.sickSpinlockTypeAfterAv = (Get-XmlAttributeValue -Element $xml.system -Name 'sickSpinlockTypeAfterAv') ?? [System.DBNull]::Value;
+                    $sysRow.latchWarnings = (Get-XmlAttributeValue -Element $xml.system -Name 'latchWarnings') ?? [System.DBNull]::Value;
+                    $isAccessViolationOccurred = (Get-XmlAttributeValue -Element $xml.system -Name 'isAccessViolationOccurred');
+                    $sysRow.isAccessViolationOccurred = if([string]::IsNullOrEmpty($isAccessViolationOccurred)) {[System.DBNull]::Value} else {(ConvertTo-Bool $isAccessViolationOccurred)};
+                    $sysRow.writeAccessViolationCount = (Get-XmlAttributeValue -Element $xml.system -Name 'writeAccessViolationCount') ?? [System.DBNull]::Value;
+                    $sysRow.totalDumpRequests = (Get-XmlAttributeValue -Element $xml.system -Name 'totalDumpRequests') ?? [System.DBNull]::Value;
+                    $sysRow.intervalDumpRequests = (Get-XmlAttributeValue -Element $xml.system -Name 'intervalDumpRequests') ?? [System.DBNull]::Value;
+                    $sysRow.nonYieldingTasksReported = (Get-XmlAttributeValue -Element $xml.system -Name 'nonYieldingTasksReported') ?? [System.DBNull]::Value;
+                    $sysRow.pageFaults = (Get-XmlAttributeValue -Element $xml.system -Name 'pageFaults') ?? [System.DBNull]::Value;
+                    $sysRow.systemCpuUtilization = (Get-XmlAttributeValue -Element $xml.system -Name 'systemCpuUtilization') ?? [System.DBNull]::Value;
+                    $sysRow.sqlCpuUtilization = (Get-XmlAttributeValue -Element $xml.system -Name 'sqlCpuUtilization') ?? [System.DBNull]::Value;
+                    $sysRow.BadPagesDetected = (Get-XmlAttributeValue -Element $xml.system -Name 'BadPagesDetected') ?? [System.DBNull]::Value;
+                    $sysRow.BadPagesFixed = (Get-XmlAttributeValue -Element $xml.system -Name 'BadPagesFixed') ?? [System.DBNull]::Value;
+                    $sysRow.LastBadPageAddress = (Get-XmlAttributeValue -Element $xml.system -Name 'LastBadPageAddress') ?? [System.DBNull]::Value;
                     $SysTable.Rows.Add($sysRow);
                 }
                 default
@@ -702,7 +1263,16 @@ foreach($xelfile in $FileNames)
     foreach($table in $Tables)
     {
         Write-Progress -Activity "Loading data into SQL Server" -CurrentOperation $xelfile  -Status $table.TableName -PercentComplete 0
-        $table | Write-SqlTableData -ServerInstance $SqlSrv -DatabaseName $Db -SchemaName $Schema -TableName $table.TableName -Force
+
+        if(!$sqlAuth)
+        {
+            $table | Write-SqlTableData -ServerInstance $SqlSrv -DatabaseName $Db -SchemaName $Schema -TableName $table.TableName -Force
+        }
+        else
+        {
+            $table | Write-SqlTableData -ServerInstance $SqlSrv -Credential $credential -DatabaseName $Db -SchemaName $Schema -TableName $table.TableName -Force
+        }
+        #$table | Write-SqlTableData -ServerInstance $SqlSrv -Credential -DatabaseName $Db -SchemaName $Schema -TableName $table.TableName -Force
 
         $table.Clear();
         Write-Progress -Activity "Loading data into SQL Server" -CurrentOperation $xelfile -Status $table.TableName -PercentComplete 100
@@ -710,6 +1280,6 @@ foreach($xelfile in $FileNames)
     Write-Progress -Activity "Loading data into SQL Server" -CurrentOperation $xelfile -PercentComplete 100 -Completed
 }
 
-"QPCount: $QPCount; ResCount: $ResCount; IOCount: $IOCount; SysCount: $SysCount; WaitCount: $WaitCount; WTFCount: $OthCount" | Out-Host
+"QPCount: $QPCount; ResCount: $ResCount; IOCount: $IOCount; SysCount: $SysCount; WaitCount: $WaitCount; SchedulerMonitorCount: $SchedulerMonitorCount; ConnectivityCount: $ConnectivityCount; ErrorReportedCount: $ErrorReportedCount; SecurityErrorCount: $SecurityErrorCount; XmlDeadlockCount: $XmlDeadlockCount; AvailabilityGroupCount: $AvailabilityGroupCount; MemoryBrokerCount: $MemoryBrokerCount; ResourceMonitorCount: $ResourceMonitorCount; WTFCount: $OthCount" | Out-Host
 
 $QPStatsTable | Format-Table | Out-Host
